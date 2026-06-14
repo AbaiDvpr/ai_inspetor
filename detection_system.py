@@ -75,6 +75,26 @@ def read_camera_frame(
     return False, frame
 
 
+def read_latest_frame(
+    cap: cv2.VideoCapture,
+    *,
+    is_stream: bool = False,
+    max_drain: int = 12,
+) -> tuple[bool, np.ndarray | None]:
+    """For RTSP: skip queued frames and process only the freshest one."""
+    if not is_stream:
+        ret, frame = cap.read()
+        return ret, frame
+
+    ret, frame = False, None
+    for _ in range(max_drain):
+        ok, f = cap.read()
+        if not ok or f is None or f.size == 0:
+            break
+        ret, frame = ok, f
+    return ret, frame
+
+
 class DetectionSystem:
     def __init__(
         self,
@@ -92,6 +112,9 @@ class DetectionSystem:
         debug_face=False,
         enroll_iin: str | None = None,
         detect_all_objects=True,
+        imgsz: int = 480,
+        pose_every: int = 2,
+        max_faces: int = 3,
     ):
         self.conf_threshold = conf_threshold
         self.source = source
@@ -99,6 +122,12 @@ class DetectionSystem:
         self.show_fps = show_fps
         self.fight_threshold = fight_threshold
         self.detect_all_objects = detect_all_objects
+        self.imgsz = imgsz
+        self.pose_every = max(1, pose_every)
+        self.max_faces = max(1, max_faces)
+        self.frame_idx = 0
+        self._last_fight = False
+        self._last_aggression = 0
         self.known_faces_dir = known_faces_dir
         self.face_threshold = face_threshold
         self.face_interval = face_interval
@@ -136,6 +165,7 @@ class DetectionSystem:
             print("📦 Object detection: ON (phone, laptop, cup, bottle, ...)")
         else:
             print("📦 Object detection: OFF (--people-only)")
+        print(f"⚡ Performance: imgsz={self.imgsz}, pose every {self.pose_every} frame(s), face cache {self.face_interval}s")
 
         self.prev_frame = None
         self.prev_keypoints = None
@@ -243,13 +273,11 @@ class DetectionSystem:
         except Exception:
             pass
 
-        if best_iin != "Unknown":
-            self.identity_cache[track_id] = (
-                best_iin,
-                best_sim,
-                now + self.face_interval,
-            )
-
+        self.identity_cache[track_id] = (
+            best_iin,
+            best_sim,
+            now + self.face_interval,
+        )
         return best_iin, best_sim
 
     def enroll_from_frame(self, frame: np.ndarray, iin: str) -> bool:
@@ -451,10 +479,12 @@ class DetectionSystem:
         return frame
 
     def process_frame(self, frame):
+        self.frame_idx += 1
         track_kwargs: dict[str, Any] = {
             "persist": True,
             "tracker": "bytetrack.yaml",
             "conf": self.conf_threshold,
+            "imgsz": self.imgsz,
             "verbose": False,
         }
         if not self.detect_all_objects:
@@ -469,15 +499,38 @@ class DetectionSystem:
         self._last_valid_boxes = valid_persons
         person_count = len(valid_persons)
 
+        # Face recognition is heavy — only on largest N people in frame
+        face_targets = sorted(
+            valid_persons,
+            key=lambda b: float((b.xyxy[0][2] - b.xyxy[0][0]) * (b.xyxy[0][3] - b.xyxy[0][1])),
+            reverse=True,
+        )[: self.max_faces]
+        face_ids = {
+            int(box.id.item()) if box.id is not None else idx + 1
+            for idx, box in enumerate(face_targets)
+        }
+
         person_iins: list[tuple[Any, str, float]] = []
         for idx, box in enumerate(valid_persons):
             track_id = int(box.id.item()) if box.id is not None else idx + 1
-            iin, sim = self._recognize_person(frame, box, track_id)
+            if track_id in face_ids:
+                iin, sim = self._recognize_person(frame, box, track_id)
+            else:
+                cached = self.identity_cache.get(track_id)
+                iin, sim = (cached[0], cached[1]) if cached else ("Unknown", 0.0)
             person_iins.append((box, iin, sim))
 
         motion_level = self.calculate_motion(frame)
-        pose_results = self.model_pose(frame, conf=self.conf_threshold, verbose=False)
-        fight_detected, aggression = self.detect_fight(pose_results)
+        if self.frame_idx % self.pose_every == 0:
+            pose_results = self.model_pose(
+                frame, conf=self.conf_threshold, imgsz=self.imgsz, verbose=False
+            )
+            fight_detected, aggression = self.detect_fight(pose_results)
+            self._last_fight = fight_detected
+            self._last_aggression = aggression
+        else:
+            fight_detected = self._last_fight
+            aggression = self._last_aggression
 
         self.fps_counter.append(1 / (time.time() - self.prev_time))
         self.prev_time = time.time()
@@ -555,7 +608,7 @@ class DetectionSystem:
         stream = isinstance(source, str) and is_stream_url(source)
         print(f"🚀 Starting video capture from: {mask_source(source)}")
         if stream:
-            print("📡 RTSP/HTTP stream mode (TCP, low buffer)")
+            print("📡 RTSP mode: TCP, low buffer, skip old frames")
 
         cap = open_video_capture(source)
 
@@ -602,8 +655,8 @@ class DetectionSystem:
         stream_failures = 0
         try:
             while True:
-                ret, frame = cap.read()
-                if not ret or frame is None or frame.size == 0:
+                ret, frame = read_latest_frame(cap, is_stream=stream)
+                if not ret or frame is None:
                     ret, frame = read_camera_frame(cap, warmup=10, is_stream=stream)
                 if not ret or frame is None:
                     stream_failures += 1
@@ -680,6 +733,10 @@ def main():
         default=3,
         help="Aggression score to trigger FIGHT",
     )
+    perf = parser.add_argument_group("performance (RTSP lag fix)")
+    perf.add_argument("--imgsz", type=int, default=480, help="YOLO size (480=fast, 640=accurate)")
+    perf.add_argument("--pose-every", type=int, default=2, help="Run pose/fight every N frames")
+    perf.add_argument("--max-faces", type=int, default=3, help="Max people for IIN recognition per frame")
 
     face = parser.add_argument_group("face recognition (IIN)")
     face.add_argument("--faces-dir", default="known_faces", help="Reference photos directory")
@@ -689,7 +746,7 @@ def main():
         default=0.35,
         help="Порог схожести лица (ниже = легче распознать)",
     )
-    face.add_argument("--face-interval", type=float, default=0.5, help="Cache successful match (seconds)")
+    face.add_argument("--face-interval", type=float, default=1.0, help="Cache face result (seconds)")
     face.add_argument("--debug-face", action="store_true", help="Show similarity scores on screen")
     face.add_argument("--enroll-iin", metavar="IIN", help="Press E to save face from webcam")
     face.add_argument(
@@ -716,6 +773,9 @@ def main():
         debug_face=args.debug_face,
         enroll_iin=args.enroll_iin,
         detect_all_objects=not args.people_only,
+        imgsz=args.imgsz,
+        pose_every=args.pose_every,
+        max_faces=args.max_faces,
     )
 
     system.run()
