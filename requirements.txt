@@ -1,0 +1,6 @@
+ultralytics>=8.4.0
+opencv-python>=4.8.0
+numpy>=1.24.0
+insightface>=0.7.3
+# Mac CoreML acceleration for InsightFace (auto-detected):
+onnxruntime>=1.16.0

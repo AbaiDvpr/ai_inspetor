@@ -1,0 +1,17 @@
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+
+# macOS
+.DS_Store
+
+# Локальные настройки
+.env
+*.local
+
+# Записи и скриншоты
+output_*.mp4
+screenshot_*.jpg
